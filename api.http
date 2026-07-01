@@ -1,0 +1,947 @@
+###############################################################################
+#  Digital Wallet & Payment Platform — GUIDED API WALKTHROUGH (api.http)
+#
+#  This is a learning companion, not just a request collection. Run it TOP TO
+#  BOTTOM and it teaches the architecture the same way docs/13-learning-roadmap.md
+#  explains it. Every section says: WHY the request exists, WHICH service handles
+#  it, the BUSINESS capability, the DB change, the EVENTS produced, the downstream
+#  effects, the DISTRIBUTED-SYSTEMS concept it demonstrates, what SUCCESS looks
+#  like, what FAILURE looks like, and what to VERIFY.
+#
+#  -------------------------------------------------------------------------
+#  HOW TO RUN
+#  -------------------------------------------------------------------------
+#  1. Bring the platform up first:   docker compose up   (wait until all healthy)
+#  2. This file targets the IntelliJ HTTP Client (the native .http runner).
+#       - Token/id capture uses  > {% client.global.set(...) %}  response handlers.
+#       - Fresh idempotency keys use  {{$uuid}}.
+#       - Run requests in order — later requests reuse variables captured earlier.
+#  3. VS Code "REST Client" users: replace {{$uuid}} with {{$guid}}, and replace
+#     the  > {% ... %}  capture blocks with  "# @name x"  +  {{x.response.body.$.field}}.
+#     (IntelliJ is recommended for the guided flow — capture is automatic.)
+#
+#  -------------------------------------------------------------------------
+#  TOPOLOGY (ports)
+#  -------------------------------------------------------------------------
+#  auth-server 9000 · gateway 8080 · wallet-ledger 8081 · orchestration 8082
+#  mock-psp 8083 · reconciliation 8084 · notification 8085
+#  infra: postgres 5432 · redpanda/kafka 19092 · mongo 27017
+#  observability UIs (open in a browser): jaeger 16686 · prometheus 9090 · grafana 3000
+#
+#  GOLDEN RULE of this project: correctness of money movement beats everything.
+#  Keep asking: "would a payments team trust this with money?"
+###############################################################################
+
+@gateway        = http://localhost:8080
+@auth           = http://localhost:9000
+@walletLedger   = http://localhost:8081
+@orchestration  = http://localhost:8082
+@psp            = http://localhost:8083
+@reconciliation = http://localhost:8084
+@notification   = http://localhost:8085
+@prometheus     = http://localhost:9090
+@jaeger         = http://localhost:16686
+
+# A FIXED idempotency key used only for the duplicate-fire DEMO in §5.
+# To re-run that demo from a clean slate, bump the suffix (…-002, …-003, …).
+@dupTransferKey = demo-transfer-key-001
+
+
+###############################################################################
+#  PHASE 0 — IS THE PLATFORM ALIVE?  (Roadmap: M22 Observability, M25 Compose)
+#  ---------------------------------------------------------------------------
+#  WHY: In a distributed system you verify readiness before you trust behaviour.
+#  CONCEPT: liveness (process up) vs readiness (ready to serve — DB/Kafka reachable).
+#  VERIFY: each returns 200 with status "UP". If a service is DOWN, money flows
+#          will fail in confusing ways — fix infra first.
+###############################################################################
+
+### Gateway health (the only publicly exposed service)
+GET {{gateway}}/actuator/health
+
+### Wallet/ledger readiness (the heart — must be UP before any money moves)
+GET {{walletLedger}}/actuator/health/readiness
+
+### Orchestration readiness (the saga coordinator)
+GET {{orchestration}}/actuator/health/readiness
+
+### Mock PSP readiness (our stand-in external provider)
+GET {{psp}}/actuator/health/readiness
+
+### Reconciliation readiness
+GET {{reconciliation}}/actuator/health/readiness
+
+### Notification readiness
+GET {{notification}}/actuator/health/readiness
+
+
+###############################################################################
+#  PHASE 1 — AUTHENTICATION & IDENTITY  (Roadmap: M10 OAuth2 & Security)
+#  ---------------------------------------------------------------------------
+#  SERVICE: auth-server (9000). It MINTS JWTs and publishes the public keys at
+#  /.well-known/jwks.json. Every other service is an OAuth2 RESOURCE SERVER that
+#  validates a token's signature against that JWKS — no shared secret, no call-home.
+#
+#  CONCEPTS: OAuth2 grants (password vs client-credentials), JWT claims (sub/roles/exp),
+#  resource-server validation via JWKS, and the THREE role tiers:
+#     ROLE_USER  — a wallet owner (alice, bob)
+#     ROLE_ADMIN — operator (admin); can also do everything a user can
+#     ROLE_SERVICE — a service identity (orchestration, reconciliation) for /internal/**
+#
+#  All credentials here are THROWAWAY DEMO values. There is no real money anywhere.
+###############################################################################
+
+### 1.1  Inspect the JWKS (the public keys resource servers trust)
+# WHY: this is HOW a service validates a token without phoning home. The kid here
+#      matches the "kid" header inside every JWT below.
+GET {{auth}}/.well-known/jwks.json
+
+### 1.2  Log in as ALICE (password grant → ROLE_USER)
+# DB: none (demo identities are in-memory). Returns a signed JWT whose "sub" is
+# alice's stable id (1111…). That sub is what every OWNERSHIP check compares against.
+POST {{auth}}/auth/token
+Content-Type: application/json
+
+{
+  "grantType": "password",
+  "username": "alice",
+  "password": "password"
+}
+
+> {%
+    client.global.set("aliceToken", response.body.accessToken);
+    client.global.set("aliceSub", response.body.subject);
+    client.log("alice sub = " + response.body.subject);
+%}
+
+### 1.3  Log in as BOB (a SECOND user — used later to prove ownership isolation)
+POST {{auth}}/auth/token
+Content-Type: application/json
+
+{
+  "grantType": "password",
+  "username": "bob",
+  "password": "password"
+}
+
+> {% client.global.set("bobToken", response.body.accessToken); %}
+
+### 1.4  Log in as ADMIN (ROLE_ADMIN + ROLE_USER — operates PSP faults & reconciliation)
+POST {{auth}}/auth/token
+Content-Type: application/json
+
+{
+  "grantType": "password",
+  "username": "admin",
+  "password": "password"
+}
+
+> {% client.global.set("adminToken", response.body.accessToken); %}
+
+### 1.5  Get a SERVICE token (client-credentials grant → ROLE_SERVICE)
+# WHY: this is how one SERVICE proves its identity to another. The reconciliation
+# and orchestration services use exactly this grant internally to read /internal/**
+# endpoints on the ledger/saga/PSP. We grab one here to exercise those endpoints
+# directly and to drive the PSP from a service identity.
+POST {{auth}}/auth/token
+Content-Type: application/json
+
+{
+  "grantType": "client_credentials",
+  "clientId": "reconciliation-service",
+  "clientSecret": "reconciliation-secret"
+}
+
+> {% client.global.set("serviceToken", response.body.accessToken); %}
+
+### 1.6  FAILURE CASE: wrong password → 401 Unauthorized
+# CONCEPT: authentication failure is distinct from authorization failure (§3).
+POST {{auth}}/auth/token
+Content-Type: application/json
+
+{
+  "grantType": "password",
+  "username": "alice",
+  "password": "wrong-password"
+}
+# EXPECT: 401. No token issued.
+
+
+###############################################################################
+#  PHASE 2 — WALLET LIFECYCLE  (Roadmap: M4 API Design, M5 DB, M8 Ledger)
+#  ---------------------------------------------------------------------------
+#  SERVICE: wallet-ledger-service (8081), reached via the GATEWAY (8080).
+#  CAPABILITY: open accounts (wallets) and read balances/statements.
+#
+#  KEY DESIGN POINTS to notice:
+#   - The OWNER of a new wallet is taken from the JWT "sub", NEVER from the body.
+#     (You can't open a wallet "for someone else" by lying in JSON.)
+#   - balance is in MINOR UNITS (cents) as an integer — never floating point.
+#   - "version" is the optimistic-locking @Version column (M7 Concurrency).
+###############################################################################
+
+### 2.1  Create ALICE's primary wallet (INR)
+# DB: inserts one row in `account` owned by alice's sub, balance 0.
+# EVENT: emits AccountCreated to the `account-events` topic (→ notification later).
+# NOTE: account creation is a mutation, so it flows through the gateway with a JWT.
+POST {{gateway}}/api/v1/accounts
+Authorization: Bearer {{aliceToken}}
+Content-Type: application/json
+
+{
+  "currency": "INR"
+}
+
+> {%
+    client.global.set("aliceWallet", response.body.accountId);
+    client.log("alice wallet = " + response.body.accountId
+        + " owner = " + response.body.ownerId
+        + " balance = " + response.body.balance);
+%}
+
+### 2.2  Create ALICE's SECOND wallet (transfer destination in §4)
+POST {{gateway}}/api/v1/accounts
+Authorization: Bearer {{aliceToken}}
+Content-Type: application/json
+
+{
+  "currency": "INR"
+}
+
+> {% client.global.set("aliceWallet2", response.body.accountId); %}
+
+### 2.3  Create BOB's wallet (used to prove ownership isolation in §2.6)
+POST {{gateway}}/api/v1/accounts
+Authorization: Bearer {{bobToken}}
+Content-Type: application/json
+
+{
+  "currency": "INR"
+}
+
+> {% client.global.set("bobWallet", response.body.accountId); %}
+
+### 2.4  Read ALICE's wallet (owner reading own resource → 200)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}
+Authorization: Bearer {{aliceToken}}
+
+### 2.5  SECURITY: no token at all → 401 Unauthorized
+# CONCEPT: the resource server rejects unauthenticated requests outright.
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}
+# EXPECT: 401.
+
+### 2.6  SECURITY (THE BIG ONE): alice tries to read BOB's wallet → 403 Forbidden
+# CONCEPT: RBAC vs OWNERSHIP. Alice has a perfectly VALID token with ROLE_USER —
+# authentication succeeds. But authorization fails because the wallet's ownerId
+# (bob's sub) ≠ the token's sub. A role lets you USE the endpoint; ownership decides
+# WHICH ROWS you may touch. A money system needs BOTH. This is the #1 access bug.
+GET {{gateway}}/api/v1/accounts/{{bobWallet}}
+Authorization: Bearer {{aliceToken}}
+# EXPECT: 403 Forbidden (problem+json), NOT 401.
+
+
+###############################################################################
+#  PHASE 3 — FUNDING & IDEMPOTENCY  (Roadmap: M9 Idempotency, M6 Transactions)
+#  ---------------------------------------------------------------------------
+#  CAPABILITY: top up a wallet from the system "external-funding" account
+#  (00000000-…-000000000002). This is the minimal way to get money INTO the
+#  closed system so we have something to transfer/pay with.
+#
+#  CONCEPT — IDEMPOTENCY: every money mutation requires an `Idempotency-Key`.
+#  The server stores (key → result) under a UNIQUE constraint, so a retried or
+#  duplicated request returns the ORIGINAL result and moves money EXACTLY ONCE.
+#  Watch the `X-Idempotency-Replayed` response header.
+#
+#  LEDGER (double-entry): a deposit writes TWO balanced rows sharing a
+#  transaction_id — debit external-funding, credit alice — summing to zero.
+###############################################################################
+
+### 3.1  Fund alice's primary wallet with $500.00 (50000 minor units)
+# Fresh idempotency key → this is a NEW operation, money moves once.
+POST {{gateway}}/api/v1/accounts/{{aliceWallet}}/deposits
+Authorization: Bearer {{aliceToken}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{
+  "amount": 50000,
+  "currency": "INR",
+  "reference": "initial top-up"
+}
+# VERIFY in 3.4 that balance = 50000.  Response header X-Idempotency-Replayed: false
+
+### 3.2  IDEMPOTENCY DEMO — fire a $10.00 deposit with a FIXED key (first time)
+# This SAME key is reused in 3.3. Money should move on THIS call only.
+POST {{gateway}}/api/v1/accounts/{{aliceWallet}}/deposits
+Authorization: Bearer {{aliceToken}}
+Idempotency-Key: deposit-demo-key-001
+Content-Type: application/json
+
+{
+  "amount": 1000,
+  "currency": "INR",
+  "reference": "idempotency demo"
+}
+# EXPECT: X-Idempotency-Replayed: false  (first application).
+
+### 3.3  IDEMPOTENCY DEMO — SAME key again → replay, NO second movement
+# CONCEPT: this is what makes POST safe under client retries AND concurrent
+# duplicates. The unique constraint makes "first writer wins" atomic; the stored
+# result is returned verbatim. Balance changes by 1000 TOTAL across 3.2+3.3, not 2000.
+POST {{gateway}}/api/v1/accounts/{{aliceWallet}}/deposits
+Authorization: Bearer {{aliceToken}}
+Idempotency-Key: deposit-demo-key-001
+Content-Type: application/json
+
+{
+  "amount": 1000,
+  "currency": "INR",
+  "reference": "idempotency demo"
+}
+# EXPECT: identical body, X-Idempotency-Replayed: true. Balance moved ONCE.
+
+### 3.4  Confirm balance = 51000 (50000 + ONE 1000 deposit, not two)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}
+Authorization: Bearer {{aliceToken}}
+# VERIFY: "balance": 51000. If you see 52000, idempotency failed.
+
+
+###############################################################################
+#  PHASE 3.5 — TRANSACTION PIN (STEP-UP AUTHORIZATION)   (P1, docs/18)
+#  ---------------------------------------------------------------------------
+#  CONCEPT — AUTHENTICATION vs TRANSACTION AUTHORIZATION:
+#    Logging in (username/password → JWT) proves WHO you are. Moving money needs
+#    a SECOND factor: a 6-digit transaction PIN you confirm PER money action —
+#    exactly like a UPI PIN. A stolen session alone cannot drain a wallet.
+#
+#  HOW IT WORKS HERE:
+#    1. You verify the PIN at the auth-server → it mints a SHORT-LIVED step-up
+#       token (claim txn_auth=true, ~120s TTL).
+#    2. You attach that token as `X-Txn-Authorization` on the transfer / payment
+#       / wallet-close request. The money service validates it (same JWKS) and
+#       checks it belongs to you — otherwise 403 (NOT 401: your session is fine,
+#       you just need to re-confirm your PIN).
+#
+#  The seeded demo users (alice/bob/admin) have the demo PIN 123456.
+###############################################################################
+
+### 3.5  Verify alice's PIN → capture a step-up token (RE-RUN THIS if a money call below 403s)
+# The PIN never travels to the money services and is never stored in plaintext
+# (BCrypt-hashed in the auth DB). Only the resulting short-lived token does.
+POST {{auth}}/auth/verify-pin
+Authorization: Bearer {{aliceToken}}
+Content-Type: application/json
+
+{
+  "pin": "123456"
+}
+
+> {%
+    client.global.set("aliceStepUp", response.body.accessToken);
+    client.log("alice step-up token (expires in " + response.body.expiresIn + "s)");
+%}
+# EXPECT: 200 + a token. A WRONG pin → 422 "Incorrect PIN" (your session stays valid).
+
+
+###############################################################################
+#  PHASE 4 — WALLET-TO-WALLET TRANSFER  (Roadmap: M7 Concurrency, M8 Ledger)
+#  ---------------------------------------------------------------------------
+#  CAPABILITY: move money between two wallets in ONE local DB transaction.
+#
+#  CONCEPTS:
+#   - ATOMICITY: debit source + credit destination commit together or not at all.
+#   - OWNERSHIP: the SOURCE account must be owned by the caller (you can't spend
+#     someone else's wallet).
+#   - CONCURRENCY: internally this uses pessimistic row locks acquired in
+#     ASCENDING ACCOUNT-ID ORDER to prevent deadlock between A→B and B→A transfers,
+#     and checks the balance on the LOCKED row (no double-spend window).
+#   - DOUBLE-ENTRY: two balanced rows, sum zero, system total conserved.
+###############################################################################
+
+### 4.1  Transfer $150.00 from alice's wallet 1 → alice's wallet 2
+POST {{gateway}}/api/v1/transfers
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{
+  "sourceAccountId": "{{aliceWallet}}",
+  "destinationAccountId": "{{aliceWallet2}}",
+  "amount": 15000,
+  "currency": "INR",
+  "reference": "wallet1 to wallet2"
+}
+# EXPECT: 200/201. Source -15000, destination +15000. System total unchanged.
+
+### 4.2  Verify source balance dropped (51000 - 15000 = 36000)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}
+Authorization: Bearer {{aliceToken}}
+
+### 4.3  Verify destination balance rose (0 + 15000 = 15000)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet2}}
+Authorization: Bearer {{aliceToken}}
+
+### 4.4  SECURITY: alice transfers FROM bob's wallet → 403 (not the source owner)
+# CONCEPT: ownership is enforced on the SOURCE account against the token sub.
+POST {{gateway}}/api/v1/transfers
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{
+  "sourceAccountId": "{{bobWallet}}",
+  "destinationAccountId": "{{aliceWallet}}",
+  "amount": 100,
+  "currency": "INR",
+  "reference": "should be rejected"
+}
+# EXPECT: 403. Bob's money is safe from alice.
+
+### 4.5  FAILURE: overdraw — transfer more than the balance → rejected, books stay balanced
+POST {{gateway}}/api/v1/transfers
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{
+  "sourceAccountId": "{{aliceWallet}}",
+  "destinationAccountId": "{{aliceWallet2}}",
+  "amount": 999999999,
+  "currency": "INR",
+  "reference": "overdraw attempt"
+}
+# EXPECT: 4xx (insufficient funds). NO negative balance is ever created.
+
+### 4.6  P2 — send by UPI-style ADDRESS (alice → bob@wallet), not a UUID
+# CONCEPT (docs/18): every user has a derived VPA `username@wallet`. The ledger resolves
+# the address → bob's primary active INR wallet (validate-before-send). Username and the
+# 11-digit wallet number still work too; a merchant address (merchant.x@wallet) is rejected
+# here — you PAY a merchant, you don't TRANSFER to one.
+# TIP: GET {{gateway}}/api/v1/transfers/recipient?handle=bob@wallet&currency=INR first to
+# preview {name, vpa, walletNumber} — that's the "show recipient before confirm" step.
+POST {{gateway}}/api/v1/transfers
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{
+  "sourceAccountId": "{{aliceWallet}}",
+  "recipient": "bob@wallet",
+  "amount": 5000,
+  "currency": "INR",
+  "reference": "by address"
+}
+# EXPECT: 201. Bob (bob@wallet) receives 5000. Try "recipient":"merchant.amazon@wallet" → 404.
+
+
+###############################################################################
+#  PHASE 5 — LEDGER VERIFICATION  (Roadmap: M8 Double-Entry Ledger)
+#  ---------------------------------------------------------------------------
+#  The ledger is the SOURCE OF TRUTH. Here you read it back and prove it balances.
+###############################################################################
+
+### 5.1  Alice's wallet-1 STATEMENT (the double-entry rows for this account)
+# READ each entry: deposits (credits) and the transfer (a debit). Every entry
+# belongs to a transaction whose entries sum to ZERO across all accounts.
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}/statement?page=0&size=50
+Authorization: Bearer {{aliceToken}}
+
+### 5.2  Alice's wallet-2 statement (the matching credit side of the transfer)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet2}}/statement?page=0&size=50
+Authorization: Bearer {{aliceToken}}
+
+### 5.3  INTERNAL: ledger reconciliation summary (ROLE_SERVICE only)
+# WHY: this is the system-wide invariant view reconciliation uses — it re-derives
+# balances from entries and reports whether the books balance globally.
+# CONCEPT: /internal/** is a SERVICE-only surface; a user token is rejected here (see 5.4).
+GET {{walletLedger}}/internal/v1/reconciliation/summary
+Authorization: Bearer {{serviceToken}}
+# EXPECT: 200. Confirms ledger is globally balanced (sum of all entries = 0).
+
+### 5.4  SECURITY: alice (ROLE_USER) hits an INTERNAL endpoint → 403
+# CONCEPT: service identity vs user identity. /internal/** must NEVER accept a user
+# token, and is never routed through the public gateway.
+GET {{walletLedger}}/internal/v1/reconciliation/summary
+Authorization: Bearer {{aliceToken}}
+# EXPECT: 403 Forbidden.
+
+
+###############################################################################
+#  PHASE 6 — PAYMENT SAGA, HAPPY PATH  (Roadmap: M16 Saga, M17 Payment Flow)
+#  ---------------------------------------------------------------------------
+#  SERVICE: payment-orchestration-service (8082) via the gateway.
+#  CAPABILITY: pay an external party. This SPANS services (ledger debit + PSP charge)
+#  so it CANNOT be one ACID transaction — it is a SAGA: a sequence of local
+#  transactions, each with a compensating action.
+#
+#  STATE MACHINE (happy path):
+#     STARTED → WALLET_DEBITED → PSP_CONFIRMED → COMPLETED
+#  On failure it goes → COMPENSATING → COMPENSATED (the debit is REVERSED).
+#
+#  WHAT HAPPENS under the hood for a successful payment:
+#   1. idempotency check (Idempotency-Key)            [M9]
+#   2. saga row persisted: STARTED                    [durable state machine]
+#   3. debit alice's wallet via ledger /internal/debits → WALLET_DEBITED  [local txn]
+#   4. charge the PSP (wrapped in Resilience4j)        [M18]  → PSP_CONFIRMED
+#   5. settle + COMPLETED; write PaymentCompleted to the OUTBOX in the same txn [M14]
+#   6. outbox publisher ships PaymentCompleted to Kafka → notification reacts [M13/M21]
+#
+#  Every payment below has TWO requirements, already wired into each request:
+#    1. PIN STEP-UP (P1): header `X-Txn-Authorization: {{aliceStepUp}}`. The token expires
+#       in ~120s, so 6.0 refreshes it first — re-run 6.0 if a later payment returns 403.
+#    2. MERCHANT (M-series): the body carries a validated `"merchant"` address (e.g.
+#       "merchant.amazon@wallet"; GET {{gateway}}/api/v1/payments/merchants lists the seeded
+#       directory). A payment is User→Merchant, not free text (users address each other as
+#       alice@wallet / bob@wallet).
+###############################################################################
+
+### 6.0  Refresh alice's step-up token (the payments below reuse it; it expires ~120s)
+POST {{auth}}/auth/verify-pin
+Authorization: Bearer {{aliceToken}}
+Content-Type: application/json
+
+{ "pin": "123456" }
+
+> {% client.global.set("aliceStepUp", response.body.accessToken); %}
+
+### 6.1  Set the mock PSP to NORMAL (admin operates the fault lever; direct to PSP:8083)
+# CONCEPT: the PSP is OUR stub — configurable to inject failures on demand. That is
+# what makes the resilience/compensation demos REAL, not hypothetical.
+POST {{psp}}/psp/admin/v1/fault-config
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "mode": "NORMAL",
+  "latencyMs": 0,
+  "failureRate": 0.0
+}
+
+### 6.2  START A PAYMENT of $40.00 from alice's wallet-1 (happy path)
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{
+  "walletId": "{{aliceWallet}}",
+  "merchant": "merchant.amazon@wallet",
+  "amount": 4000,
+  "currency": "INR",
+  "reference": "order-1001"
+}
+
+> {%
+    client.global.set("paymentId", response.body.paymentId);
+    client.global.set("chargeId", response.body.chargeId);
+    client.log("payment state = " + response.body.state
+        + " chargeId = " + response.body.chargeId);
+%}
+# EXPECT: "state": "COMPLETED", a debitTransactionId, and a chargeId.
+
+### 6.3  Read the saga by id (the durable state machine record)
+GET {{gateway}}/api/v1/payments/{{paymentId}}
+Authorization: Bearer {{aliceToken}}
+# VERIFY: state COMPLETED. This row is what makes crash-recovery possible (M19).
+
+### 6.4  Confirm alice's wallet was debited (36000 - 4000 = 32000)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}
+Authorization: Bearer {{aliceToken}}
+# VERIFY: balance 32000. The statement (5.1) now shows the payment debit too.
+
+### 6.5  INTERNAL: list sagas (ROLE_SERVICE) — what reconciliation reads
+GET {{orchestration}}/internal/v1/sagas
+Authorization: Bearer {{serviceToken}}
+# VERIFY: your COMPLETED saga appears, with its chargeId and debit txn id.
+
+
+###############################################################################
+#  PHASE 7 — SAGA COMPENSATION (PSP DECLINE)  (Roadmap: M16 Saga, M19 Recovery)
+#  ---------------------------------------------------------------------------
+#  THE MARQUEE DEMO. We force the PSP to DECLINE. The saga will have already
+#  debited the wallet, then the charge fails — so it must COMPENSATE: write a
+#  REVERSAL transaction in the ledger (a NEW balanced entry pair — we never edit
+#  history) that fully restores the wallet. Books end balanced. This is why a saga
+#  beats a distributed transaction: there is no cross-service rollback, only
+#  forward-moving compensation.
+###############################################################################
+
+### 7.1  Force the PSP to DECLINE every charge
+POST {{psp}}/psp/admin/v1/fault-config
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "mode": "DECLINE",
+  "latencyMs": 0,
+  "failureRate": 1.0
+}
+
+### 7.2  Record alice's balance BEFORE the doomed payment (for the before/after proof)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}
+Authorization: Bearer {{aliceToken}}
+# NOTE the balance (expected 32000). It must be IDENTICAL after compensation.
+
+### 7.3  START a payment that will FAIL at the PSP step
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{
+  "walletId": "{{aliceWallet}}",
+  "merchant": "merchant.amazon@wallet",
+  "amount": 2500,
+  "currency": "INR",
+  "reference": "order-1002-will-decline"
+}
+
+> {%
+    client.global.set("failedPaymentId", response.body.paymentId);
+    client.log("state = " + response.body.state
+        + " failureReason = " + response.body.failureReason);
+%}
+# EXPECT: "state": "COMPENSATED" (debited then reversed) with a failureReason.
+
+### 7.4  Confirm the wallet is FULLY RESTORED (compensation worked)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}
+Authorization: Bearer {{aliceToken}}
+# VERIFY: balance == the value you noted in 7.2 (32000). Not 29500. The reversal
+# put the money back. The books are balanced.
+
+### 7.5  Inspect the failed saga (the COMPENSATED terminal state)
+GET {{gateway}}/api/v1/payments/{{failedPaymentId}}
+Authorization: Bearer {{aliceToken}}
+
+### 7.6  See the REVERSAL in the statement (a new balanced txn, history untouched)
+GET {{gateway}}/api/v1/accounts/{{aliceWallet}}/statement?page=0&size=50
+Authorization: Bearer {{aliceToken}}
+# VERIFY: you can see BOTH the debit and its compensating reversal — append-only.
+
+
+###############################################################################
+#  PHASE 8 — RESILIENCE: TIMEOUT & CIRCUIT BREAKER  (Roadmap: M18 Resilience4j)
+#  ---------------------------------------------------------------------------
+#  CONCEPT: a slow/dead dependency must not take down the platform. Resilience4j
+#  wraps the orchestration→PSP call with TIMEOUT + RETRY + CIRCUIT BREAKER + FALLBACK.
+#  Under sustained PSP timeouts the breaker OPENS and the saga fails FAST (→ compensate)
+#  instead of hanging threads. When the PSP recovers, the breaker half-opens then closes.
+###############################################################################
+
+### 8.1  Force the PSP to TIME OUT (sleep beyond the configured client timeout)
+POST {{psp}}/psp/admin/v1/fault-config
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "mode": "TIMEOUT",
+  "latencyMs": 8000,
+  "failureRate": 1.0
+}
+
+### 8.2  Fire payment #1 under timeout — slow failure, then compensation
+# The first calls actually wait for the timeout/retries, then compensate.
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{ "walletId": "{{aliceWallet}}", "merchant": "merchant.amazon@wallet", "amount": 1000, "currency": "INR", "reference": "cb-1" }
+# EXPECT: COMPENSATED. Note how long it takes (it waited on timeout+retry).
+
+### 8.3  Fire payment #2
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{ "walletId": "{{aliceWallet}}", "merchant": "merchant.amazon@wallet", "amount": 1000, "currency": "INR", "reference": "cb-2" }
+
+### 8.4  Fire payment #3 (and run a few more) to TRIP the breaker OPEN
+# Once the failure-rate threshold is crossed, the breaker OPENS: subsequent calls
+# return IMMEDIATELY (fail fast) without even hitting the PSP — notice the latency drop.
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{ "walletId": "{{aliceWallet}}", "merchant": "merchant.amazon@wallet", "amount": 1000, "currency": "INR", "reference": "cb-3" }
+# EXPECT: COMPENSATED, but FAST. The wallet is restored every time — books balanced.
+
+### 8.5  Observe the circuit-breaker state in metrics (M23)
+# Look for resilience4j_circuitbreaker_state with state="open".
+GET {{orchestration}}/actuator/prometheus
+# (Ctrl/Cmd-F for "resilience4j_circuitbreaker_state".)
+
+### 8.6  RECOVER: set the PSP back to NORMAL
+POST {{psp}}/psp/admin/v1/fault-config
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{ "mode": "NORMAL", "latencyMs": 0, "failureRate": 0.0 }
+
+### 8.7  Fire a payment to let the breaker HALF-OPEN → CLOSE (system self-heals)
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{ "walletId": "{{aliceWallet}}", "merchant": "merchant.amazon@wallet", "amount": 1000, "currency": "INR", "reference": "cb-recover" }
+# EXPECT: COMPLETED again. (If still OPEN, wait a few seconds and retry — the
+# breaker needs a moment in half-open before it fully closes.)
+
+
+###############################################################################
+#  PHASE 9 — RECONCILIATION & SETTLEMENT  (Roadmap: M20 Reconciliation)
+#  ---------------------------------------------------------------------------
+#  SERVICE: reconciliation-service (8084), admin API via gateway.
+#  WHY: even with perfect code, distributed systems drift. Reconciliation is the
+#  INDEPENDENT CONTROL that re-derives the truth from THREE sources — the ledger,
+#  the saga store, and the PSP — and FLAGS discrepancies. It assumes the system
+#  might be wrong. This is the feature that makes a payments team trust the platform.
+#
+#  Discrepancy types it can raise: COMPLETED_WITHOUT_AUTHORIZED_CHARGE,
+#  COMPLETED_WITHOUT_LEDGER_DEBIT, AMOUNT_MISMATCH, COMPENSATED_WITH_ACTIVE_CHARGE,
+#  ORPHAN_CHARGE, SETTLEMENT_IMBALANCE, LEDGER_NOT_BALANCED.
+###############################################################################
+
+### 9.1  Run a CLEAN reconciliation (everything currently agrees)
+# It reads ledger+saga+PSP (using its OWN service token internally) and cross-checks.
+POST {{gateway}}/api/v1/reconciliation/runs
+Authorization: Bearer {{adminToken}}
+
+> {%
+    client.global.set("reconRunId", response.body.runId);
+    client.log("run " + response.body.runId
+        + " discrepancies = " + response.body.discrepancyCount);
+%}
+# EXPECT: discrepancyCount 0. Books, sagas, and PSP all agree.
+
+### 9.2  ---- INJECT AN ANOMALY ----
+# We refund a SUCCESSFUL charge DIRECTLY at the PSP (service identity), WITHOUT
+# telling the ledger/saga. Now the PSP says "refunded" but our books still show the
+# payment as settled → a real-world drift reconciliation must catch.
+# (Uses the chargeId captured from the happy-path payment in §6.2.)
+POST {{psp}}/psp/v1/charges/{{chargeId}}/refund
+Authorization: Bearer {{serviceToken}}
+
+### 9.3  Run reconciliation AGAIN → it should now DETECT a discrepancy
+POST {{gateway}}/api/v1/reconciliation/runs
+Authorization: Bearer {{adminToken}}
+
+> {%
+    client.global.set("reconRunId2", response.body.runId);
+    client.log("run " + response.body.runId
+        + " discrepancies = " + response.body.discrepancyCount);
+%}
+# EXPECT: discrepancyCount >= 1 (e.g. COMPENSATED_WITH_ACTIVE_CHARGE / ORPHAN_CHARGE /
+# a settlement mismatch — the control noticed PSP and ledger disagree).
+
+### 9.4  Drill into the discrepancies of that run (the investigation view)
+GET {{gateway}}/api/v1/reconciliation/runs/{{reconRunId2}}/discrepancies
+Authorization: Bearer {{adminToken}}
+# READ the type + details: this is exactly what an ops engineer would triage.
+
+### 9.5  Browse recent reconciliation runs (history)
+GET {{gateway}}/api/v1/reconciliation/runs?size=10
+Authorization: Bearer {{adminToken}}
+
+### 9.6  SECURITY: alice (ROLE_USER) tries to run reconciliation → 403
+# CONCEPT: reconciliation is an ADMIN/operator capability.
+POST {{gateway}}/api/v1/reconciliation/runs
+Authorization: Bearer {{aliceToken}}
+# EXPECT: 403.
+
+
+###############################################################################
+#  PHASE 10 — NOTIFICATIONS  (Roadmap: M21 Notifications & Polyglot Persistence)
+#  ---------------------------------------------------------------------------
+#  SERVICE: notification-service (8085), MongoDB-backed, purely EVENT-DRIVEN.
+#  It CONSUMES Kafka events (payment-events, account-events, reconciliation-events)
+#  and records notification history. It is NEVER on the synchronous money path —
+#  a slow notification must never fail a payment. Consumption is IDEMPOTENT, so a
+#  re-delivered event yields ONE notification.
+#
+#  WHY Mongo here and NOT for money: notifications are high-volume, schema-flexible,
+#  append-mostly history with no cross-entity transactions — a genuine document
+#  workload. Anything touching a BALANCE stays in Postgres. (We do NOT add Mongo
+#  for "technology diversity".)
+###############################################################################
+
+### 10.1  Alice reads HER OWN notifications (owner-scoped by token sub)
+# By now alice has notifications from account creation + completed/compensated payments.
+GET {{gateway}}/api/v1/notifications
+Authorization: Bearer {{aliceToken}}
+# VERIFY: entries reference alice's payments. (Give Kafka a second to propagate.)
+
+### 10.2  ADMIN reads the "operations" feed (reconciliation alerts land here)
+# The discrepancy from §9.3 should produce an operations notification.
+GET {{gateway}}/api/v1/notifications/admin?userId=operations
+Authorization: Bearer {{adminToken}}
+
+### 10.3  SECURITY: bob cannot see alice's notifications
+# bob's own feed is empty-ish (he only created a wallet); he CANNOT read alice's.
+GET {{gateway}}/api/v1/notifications
+Authorization: Bearer {{bobToken}}
+# VERIFY: bob sees only HIS notifications, never alice's. Ownership by sub.
+
+### 10.4  DELIVERY-FAILURE DEMO — turn the mock delivery channel to FAIL
+# CONCEPT: outbound delivery (email/SMS) can fail independently; the service marks
+# the notification FAILED and retries. Toggle the fault on:
+POST {{gateway}}/api/v1/notifications/admin/delivery-fault?fail=true
+Authorization: Bearer {{adminToken}}
+
+### 10.5  Generate an event while delivery is failing (a quick deposit emits one)
+POST {{gateway}}/api/v1/accounts/{{aliceWallet}}/deposits
+Authorization: Bearer {{aliceToken}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{ "amount": 100, "currency": "INR", "reference": "notif-fault-demo" }
+
+### 10.6  Turn delivery back to HEALTHY (retry should then succeed → SENT)
+POST {{gateway}}/api/v1/notifications/admin/delivery-fault?fail=false
+Authorization: Bearer {{adminToken}}
+
+### 10.7  Re-read alice's notifications — the failed one should retry to SENT
+GET {{gateway}}/api/v1/notifications
+Authorization: Bearer {{aliceToken}}
+# VERIFY: the notification that first FAILED is eventually SENT (delivery retry).
+
+
+###############################################################################
+#  PHASE 11 — OBSERVABILITY VALIDATION  (Roadmap: M22-24)
+#  ---------------------------------------------------------------------------
+#  Prove the system EXPLAINS ITSELF: metrics (Prometheus), traces (Jaeger),
+#  and structured logs with correlation ids.
+###############################################################################
+
+### 11.1  METRICS: orchestration's Prometheus exposition
+# Find: http_server_requests_seconds_count, resilience4j_circuitbreaker_*,
+# and any custom payment counters. This is what Prometheus scrapes.
+GET {{orchestration}}/actuator/prometheus
+
+### 11.2  METRICS: query Prometheus for the payment HTTP request count (PromQL API)
+# CONCEPT: Prometheus PULLS metrics on a schedule, then you query with PromQL.
+GET {{prometheus}}/api/v1/query?query=http_server_requests_seconds_count
+
+### 11.3  METRICS: payment request RATE over the last 5 minutes (RED-style)
+GET {{prometheus}}/api/v1/query?query=rate(http_server_requests_seconds_count%5B5m%5D)
+
+### 11.4  TRACING: confirm Jaeger sees all the services reporting spans
+GET {{jaeger}}/api/services
+# EXPECT: a JSON list including gateway, payment-orchestration, wallet-ledger,
+# mock-psp, notification, reconciliation.
+
+### 11.5  TRACING: fetch recent traces for the orchestration service
+# Then OPEN the Jaeger UI (http://localhost:16686) and pick one payment trace.
+# VERIFY you can see ONE trace spanning: gateway → orchestration → ledger → PSP,
+# AND the NOTIFICATION span joined to the SAME trace via the async Kafka hop
+# (the traceparent is carried in the outbox row and replayed onto the Kafka header).
+GET {{jaeger}}/api/traces?service=payment-orchestration-service&limit=5
+# (Browser UI is far easier to read than this JSON — use it for the span tree.)
+
+### 11.6  HEALTH: detailed readiness on the gateway (components breakdown)
+GET {{gateway}}/actuator/health
+
+
+###############################################################################
+#  PHASE 12 — END-TO-END BUSINESS JOURNEY (do this last, narrate it aloud)
+#  ---------------------------------------------------------------------------
+#  A clean, self-contained story you can demo in an interview: a brand-new user
+#  funds a wallet and makes a successful payment, end to end. If you can narrate
+#  every hop and guarantee, you understand the platform (Roadmap M27).
+###############################################################################
+
+### 12.1  Fresh login as alice (re-affirm identity)
+POST {{auth}}/auth/token
+Content-Type: application/json
+
+{ "grantType": "password", "username": "alice", "password": "password" }
+
+> {% client.global.set("aliceToken", response.body.accessToken); %}
+
+### 12.1b  Refresh the step-up token for this journey (the payment in 12.5 uses it)
+POST {{auth}}/auth/verify-pin
+Authorization: Bearer {{aliceToken}}
+Content-Type: application/json
+
+{ "pin": "123456" }
+
+> {% client.global.set("aliceStepUp", response.body.accessToken); %}
+
+### 12.2  Open a fresh wallet
+POST {{gateway}}/api/v1/accounts
+Authorization: Bearer {{aliceToken}}
+Content-Type: application/json
+
+{ "currency": "INR" }
+
+> {% client.global.set("journeyWallet", response.body.accountId); %}
+
+### 12.3  Fund it ($100.00)
+POST {{gateway}}/api/v1/accounts/{{journeyWallet}}/deposits
+Authorization: Bearer {{aliceToken}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{ "amount": 10000, "currency": "INR", "reference": "journey funding" }
+
+### 12.4  Make sure the PSP is healthy
+POST {{psp}}/psp/admin/v1/fault-config
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{ "mode": "NORMAL", "latencyMs": 0, "failureRate": 0.0 }
+
+### 12.5  Pay $30.00 (the full saga, happy path)
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{aliceToken}}
+X-Txn-Authorization: {{aliceStepUp}}
+Idempotency-Key: {{$uuid}}
+Content-Type: application/json
+
+{ "walletId": "{{journeyWallet}}", "merchant": "merchant.amazon@wallet", "amount": 3000, "currency": "INR", "reference": "journey order" }
+
+> {% client.global.set("journeyPaymentId", response.body.paymentId); %}
+# EXPECT: COMPLETED.
+
+### 12.6  Verify the saga outcome
+GET {{gateway}}/api/v1/payments/{{journeyPaymentId}}
+Authorization: Bearer {{aliceToken}}
+
+### 12.7  Verify the wallet ($100 - $30 = $70 → 7000)
+GET {{gateway}}/api/v1/accounts/{{journeyWallet}}
+Authorization: Bearer {{aliceToken}}
+
+### 12.8  Verify the ledger trail (deposit credit + payment debit)
+GET {{gateway}}/api/v1/accounts/{{journeyWallet}}/statement?page=0&size=50
+Authorization: Bearer {{aliceToken}}
+
+### 12.9  Verify the notification (event-driven, async via Kafka)
+GET {{gateway}}/api/v1/notifications
+Authorization: Bearer {{aliceToken}}
+
+### 12.10  Verify the books still reconcile globally (the final word)
+POST {{gateway}}/api/v1/reconciliation/runs
+Authorization: Bearer {{adminToken}}
+# EXPECT: this fresh journey contributes NO new discrepancies. The platform agrees
+# with itself across ledger, saga, and PSP. Would a payments team trust it? Yes.
+
+###############################################################################
+#  THE END. You just exercised: OAuth2 + JWKS, RBAC + ownership, the double-entry
+#  ledger, idempotency, concurrency-safe transfers, an orchestrated saga with
+#  compensation, transactional-outbox events over Kafka, Resilience4j circuit
+#  breaking, independent reconciliation, event-driven notifications, and the three
+#  observability pillars — the whole of docs/13-learning-roadmap.md, by hand.
+###############################################################################

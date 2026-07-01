@@ -1,0 +1,56 @@
+server:
+  port: 8085
+
+spring:
+  application:
+    name: notification-service
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ${AUTH_JWKS_URI:http://localhost:9000/.well-known/jwks.json}
+  data:
+    mongodb:
+      uri: ${MONGO_URI:mongodb://localhost:27017/notifications}
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:19092}
+    consumer:
+      group-id: ${app.kafka.consumer-group:notification-service}
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      observation-enabled: true   # join the producing service's trace via the Kafka traceparent
+
+app:
+  kafka:
+    payment-events-topic: payment-events
+    reconciliation-events-topic: reconciliation-events
+    account-events-topic: account-events
+    consumer-group: notification-service
+  notifications:
+    max-attempts: 3
+    retry-interval-ms: 15000
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when-authorized
+      group:
+        readiness:
+          include: readinessState,mongo
+  health:
+    livenessstate:
+      enabled: true
+    readinessstate:
+      enabled: true
+  tracing:
+    sampling:
+      # Off by default for local IntelliJ dev; Docker overrides to 1.0 (docs/16 §A7).
+      probability: 0.0

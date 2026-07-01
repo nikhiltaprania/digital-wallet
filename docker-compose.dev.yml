@@ -1,0 +1,64 @@
+# Infra-only stack for LOCAL DEVELOPMENT (docs/16 §A7).
+#
+# Run the 7 Java services in IntelliJ; only the stateful infrastructure you can't easily run
+# in the IDE goes in Docker:
+#     docker compose -f docker-compose.dev.yml up -d
+#
+# Shares the same project name + named volumes as the full docker-compose.yml, so your data
+# persists whichever you use. Observability (Jaeger / Prometheus / Grafana) is intentionally
+# omitted — it isn't needed to learn the core flows, and tracing export is off by default in
+# dev (set MANAGEMENT_TRACING_SAMPLING_PROBABILITY=1.0 on a service to opt back in).
+name: digital-wallet
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      - --mode dev-container
+      - --smp 1
+      - --default-log-level=info
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"   # external (host) Kafka API — services in IntelliJ use this
+      - "9644:9644"     # admin
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mongo:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
+  mongodata:

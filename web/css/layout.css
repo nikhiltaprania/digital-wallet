@@ -1,0 +1,53 @@
+/* App shell, top bar, main region, and the login screen layout. */
+/* Skip link (keyboard/AT users jump straight to the main region) */
+.skip-link { position: absolute; left: 8px; top: -48px; background: var(--c-primary); color: #fff; padding: .5rem .8rem; border-radius: var(--r-sm); z-index: 100; transition: top var(--dur); }
+.skip-link:focus { top: 8px; }
+
+.app-shell { min-height: 100vh; display: flex; flex-direction: column; }
+
+.topbar {
+  height: var(--topbar-h);
+  display: flex; align-items: center; gap: var(--sp-4);
+  padding: 0 var(--sp-5);
+  background: var(--c-surface);
+  border-bottom: 1px solid var(--c-border);
+  position: sticky; top: 0; z-index: 10;
+}
+.topbar__brand { display: flex; align-items: center; gap: var(--sp-2); background: none; border: 0; font-weight: 650; }
+.brand-mark { color: var(--c-primary); font-size: 1.25rem; line-height: 1; }
+.brand-mark--lg { font-size: 2rem; }
+.brand-name { font-size: var(--fs-500); }
+.topbar__actions { margin-left: auto; display: flex; align-items: center; gap: var(--sp-2); }
+
+.role-switch { display: flex; gap: 2px; background: var(--c-surface-2); padding: 3px; border-radius: var(--r-pill); }
+.role-switch__btn { border: 0; background: transparent; padding: .4rem .9rem; border-radius: var(--r-pill); font-size: var(--fs-300); color: var(--c-text-muted); }
+.role-switch__btn.is-active { background: var(--c-surface); color: var(--c-text); box-shadow: var(--shadow-1); font-weight: 600; }
+
+.app-main { flex: 1; width: 100%; max-width: var(--maxw); margin: 0 auto; padding: var(--sp-6) var(--sp-5); outline: none; }
+.page__title { font-size: var(--fs-700); margin-bottom: var(--sp-2); }
+
+/* Login screen */
+.login-screen {
+  min-height: 100vh; display: grid; place-items: center; padding: var(--sp-5);
+  background: radial-gradient(1200px 420px at 50% -10%, var(--c-primary-50), var(--c-bg));
+}
+.login-card {
+  width: 100%; max-width: 380px;
+  background: var(--c-surface); border: 1px solid var(--c-border);
+  border-radius: var(--r-lg); box-shadow: var(--shadow-2);
+  padding: var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-4);
+}
+.login-head { text-align: center; display: flex; flex-direction: column; align-items: center; gap: var(--sp-1); margin-bottom: var(--sp-2); }
+.login-title { font-size: var(--fs-700); }
+.login-demo { margin-top: var(--sp-2); border-top: 1px solid var(--c-border); padding-top: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); }
+.demo-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.login-foot { text-align: center; }
+.link-btn { background: none; border: 0; color: var(--c-primary); font-size: var(--fs-300); font-weight: 600; padding: .25rem; }
+.link-btn:hover { text-decoration: underline; }
+
+@media (max-width: 640px) {
+  .topbar { padding: 0 var(--sp-4); gap: var(--sp-2); }
+  .app-main { padding: var(--sp-5) var(--sp-4); }
+  .account__name { display: none; }
+  .brand-name { display: none; }
+}

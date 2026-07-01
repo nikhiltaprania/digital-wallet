@@ -1,0 +1,98 @@
+server:
+  port: 8082
+
+spring:
+  application:
+    name: payment-orchestration-service
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ${AUTH_JWKS_URI:http://localhost:9000/.well-known/jwks.json}
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/orchestration}
+    username: ${DB_USERNAME:orchestration_user}
+    password: ${DB_PASSWORD:orchestration_pw}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:19092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      group-id: ${app.kafka.consumer-group:orchestration-notifier}
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      # The consumer continues the trace from the Kafka `traceparent` header the
+      # outbox publisher replays, so the async hop joins the original payment's trace.
+      observation-enabled: true
+
+# Downstream service locations (overridable per environment / Compose).
+clients:
+  auth:
+    url: ${AUTH_URL:http://localhost:9000}
+    client-id: ${AUTH_CLIENT_ID:orchestration-service}
+    client-secret: ${AUTH_CLIENT_SECRET:orchestration-secret}
+  wallet-ledger:
+    url: ${WALLET_LEDGER_URL:http://localhost:8081}
+  psp:
+    url: ${PSP_URL:http://localhost:8083}
+
+app:
+  kafka:
+    payment-events-topic: payment-events
+    consumer-group: orchestration-notifier
+  outbox:
+    poll-interval-ms: 1000
+  saga:
+    recovery-interval-ms: 15000
+    stale-after-seconds: 30
+
+# Resilience around the PSP call (docs/06 §6).
+resilience4j:
+  circuitbreaker:
+    instances:
+      psp:
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 5s
+        permitted-number-of-calls-in-half-open-state: 3
+        register-health-indicator: true
+  retry:
+    instances:
+      psp:
+        max-attempts: 3
+        wait-duration: 200ms
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when-authorized
+      group:
+        readiness:
+          include: readinessState,db
+  health:
+    livenessstate:
+      enabled: true
+    readinessstate:
+      enabled: true

@@ -1,0 +1,13 @@
+**/target
+.idea
+*.iml
+.git
+.github
+.mvn
+mvnw
+mvnw.cmd
+HELP.md
+README.md
+docker-compose.yml
+docker-compose.dev.yml
+infra

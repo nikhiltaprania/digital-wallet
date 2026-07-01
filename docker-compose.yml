@@ -1,0 +1,256 @@
+# Local-first orchestration (CLAUDE.md §9). `docker compose up` is the canonical
+# way to run and demo the platform.
+#
+# Only infrastructure that something actually USES is provisioned: Postgres (system of
+# record), Redpanda (Kafka event backbone), and the observability stack (Jaeger /
+# Prometheus / Grafana). Redis (idempotency fast-path / rate limiting, docs/07) and
+# MongoDB (audit/notification history for the deferred Notification service, docs/02)
+# are designed-in but intentionally NOT run — adding infra nothing connects to would be
+# dead weight. They are re-added the moment a real consumer for them exists.
+
+name: digital-wallet
+
+services:
+  # ---------------------------------------------------------------- infrastructure
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      - --mode dev-container
+      - --smp 1
+      - --default-log-level=info
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"   # external (host) Kafka API
+      - "9644:9644"     # admin
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # MongoDB — document store for the Notification service's history (append-only,
+  # schema-flexible notification documents). Now has a real consumer (ADR-0012).
+  mongo:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------- observability
+  jaeger:
+    image: jaegertracing/all-in-one:1.60
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"   # Jaeger UI
+      - "4318:4318"     # OTLP HTTP (services export spans here)
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+  # ---------------------------------------------------------------- services
+  auth-server:
+    build:
+      context: .
+      dockerfile: auth-server/Dockerfile
+    environment:
+      AUTH_ISSUER: http://auth-server:9000
+      DB_URL: jdbc:postgresql://postgres:5432/auth
+      DB_USERNAME: auth_user
+      DB_PASSWORD: auth_pw
+      MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "1.0"
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+    ports:
+      - "9000:9000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  wallet-ledger-service:
+    build:
+      context: .
+      dockerfile: wallet-ledger-service/Dockerfile
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/wallet_ledger
+      DB_USERNAME: wallet_user
+      DB_PASSWORD: wallet_pw
+      KAFKA_BOOTSTRAP: redpanda:9092
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "1.0"
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+    ports:
+      - "8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      auth-server:
+        condition: service_healthy
+
+  mock-psp-service:
+    build:
+      context: .
+      dockerfile: mock-psp-service/Dockerfile
+    environment:
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "1.0"
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+    ports:
+      - "8083:8083"
+    depends_on:
+      auth-server:
+        condition: service_healthy
+
+  payment-orchestration-service:
+    build:
+      context: .
+      dockerfile: payment-orchestration-service/Dockerfile
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/orchestration
+      DB_USERNAME: orchestration_user
+      DB_PASSWORD: orchestration_pw
+      KAFKA_BOOTSTRAP: redpanda:9092
+      WALLET_LEDGER_URL: http://wallet-ledger-service:8081
+      PSP_URL: http://mock-psp-service:8083
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      AUTH_URL: http://auth-server:9000
+      MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "1.0"
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+    ports:
+      - "8082:8082"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      auth-server:
+        condition: service_healthy
+      wallet-ledger-service:
+        condition: service_healthy
+      mock-psp-service:
+        condition: service_healthy
+
+  reconciliation-service:
+    build:
+      context: .
+      dockerfile: reconciliation-service/Dockerfile
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/reconciliation
+      DB_USERNAME: reconciliation_user
+      DB_PASSWORD: reconciliation_pw
+      KAFKA_BOOTSTRAP: redpanda:9092
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      AUTH_URL: http://auth-server:9000
+      ORCHESTRATION_URL: http://payment-orchestration-service:8082
+      PSP_URL: http://mock-psp-service:8083
+      WALLET_LEDGER_URL: http://wallet-ledger-service:8081
+      MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "1.0"
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+    ports:
+      - "8084:8084"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      auth-server:
+        condition: service_healthy
+      wallet-ledger-service:
+        condition: service_healthy
+      payment-orchestration-service:
+        condition: service_healthy
+      mock-psp-service:
+        condition: service_healthy
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    environment:
+      MONGO_URI: mongodb://mongo:27017/notifications
+      KAFKA_BOOTSTRAP: redpanda:9092
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "1.0"
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+    ports:
+      - "8085:8085"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      auth-server:
+        condition: service_healthy
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    environment:
+      WALLET_LEDGER_URI: http://wallet-ledger-service:8081
+      ORCHESTRATION_URI: http://payment-orchestration-service:8082
+      RECONCILIATION_URI: http://reconciliation-service:8084
+      NOTIFICATION_URI: http://notification-service:8085
+      PSP_URI: http://mock-psp-service:8083
+      AUTH_URI: http://auth-server:9000
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "1.0"
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+    ports:
+      - "8080:8080"
+    depends_on:
+      auth-server:
+        condition: service_healthy
+      wallet-ledger-service:
+        condition: service_healthy
+      payment-orchestration-service:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  mongodata:

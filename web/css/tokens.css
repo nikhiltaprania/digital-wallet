@@ -1,0 +1,59 @@
+/* Design tokens — the single source of truth for the visual language (docs/15 §6.7).
+   Light-first; a [data-theme="dark"] override is trivial later because everything below
+   references these variables, never raw values. */
+:root {
+  /* surfaces & text */
+  --c-bg:        #f6f7f9;
+  --c-surface:   #ffffff;
+  --c-surface-2: #f1f3f6;
+  --c-border:    #e3e6eb;
+  --c-text:      #1a1f29;
+  --c-text-muted:#6b7280;
+
+  /* brand & semantic */
+  --c-primary:    #4f46e5;
+  --c-primary-700:#4338ca;
+  --c-primary-50: #eef2ff;
+  --c-success:    #15803d;
+  --c-success-bg: #e7f6ec;
+  --c-danger:     #b42318;
+  --c-danger-bg:  #fdecea;
+  --c-danger-border:#f4c4bd;
+  --c-warning:    #b45309;
+  --c-warning-bg: #fef3e2;
+  --c-focus:      #6366f1;
+
+  /* typography */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --fs-300: .8125rem;
+  --fs-400: .9375rem;
+  --fs-500: 1.0625rem;
+  --fs-600: 1.25rem;
+  --fs-700: 1.5rem;
+  --fs-800: 2rem;
+  --lh: 1.5;
+
+  /* spacing scale */
+  --sp-1: .25rem;
+  --sp-2: .5rem;
+  --sp-3: .75rem;
+  --sp-4: 1rem;
+  --sp-5: 1.5rem;
+  --sp-6: 2rem;
+  --sp-7: 3rem;
+
+  /* radius, shadow, motion */
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-pill: 999px;
+  --shadow-1: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.10);
+  --shadow-2: 0 4px 12px rgba(16,24,40,.08);
+  --shadow-pop: 0 10px 30px rgba(16,24,40,.15);
+  --dur: 160ms;
+
+  /* layout */
+  --topbar-h: 60px;
+  --maxw: 1080px;
+}

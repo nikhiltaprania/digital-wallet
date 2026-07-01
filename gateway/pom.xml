@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.digitalwallet</groupId>
+        <artifactId>digital-wallet-platform</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>gateway</artifactId>
+    <name>gateway</name>
+    <description>API Gateway: routing, correlation-id injection, health. (JWT/rate-limit wired in later phases.)</description>
+
+    <dependencies>
+        <!-- Spring Cloud Gateway (reactive). Brings WebFlux + Netty. -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-gateway</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <!-- Reactive resource server: validate the JWT at the edge, then forward it. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-oauth2-resource-server</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <resources>
+            <!-- Keep the module's own resources (application.yml, etc.). -->
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <!-- Bundle the SPA into the gateway as static content, so the whole app is one
+                 artifact served from http://localhost:8080 — a single entry point, no separate
+                 static server, no CORS. The SPA is plain static files (HTML/CSS/native ES
+                 modules); there is no frontend build step. Edits to ../web are picked up on
+                 the next gateway rebuild. -->
+            <resource>
+                <directory>${project.basedir}/../web</directory>
+                <targetPath>static</targetPath>
+            </resource>
+        </resources>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>
